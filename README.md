@@ -29,6 +29,8 @@ success rates are below.</sub></p>
   * A CUDA-graph decode engine produced the wrong tokens, because the KV cache keeps its own write counter. After the
     fix it is token-exact, and RL rollouts run at 610 env-steps/s against 318.
   * Overlapping rollout generation with learning gives 1.46x episodes/s on 1+1 GPUs.
+* **Randomization ablations (2 seeds each).** Removing visual randomization cuts lift from 0.45 to 0.13. Removing
+  physics randomization halves push on every split but leaves lift unchanged. 10% of the data learns nothing.
 * **Honest negatives kept.** RL round 1 drifted, the first ablation schedule was too short to measure anything, and a
   retrain of the discrete model shows large run-to-run variance. All three are reported.
 
@@ -371,9 +373,32 @@ Randomization ablations and data scaling:
   the baseline, no camera, no visual and no physics randomization, and 10% and 30% of the data. All 6 score
   0.00-0.09 on every split (`results/abl400_*.json`). Grounding only takes hold between steps 500 and 750 (see the
   validation curves), so at 400 steps no model follows the instruction, and the ablations measure nothing.
-* **Second attempt: running.** Full 1200-step schedule, 2 seeds for each of the 5 ablations and a second baseline
-  seed (`results/abl2_<ablation>_s<seed>.json`). Each ablation will be reported against the spread between the two
-  baseline seeds.
+* **Second attempt: done.** Full 1200-step schedule, the grounded discrete recipe, 2 seeds per arm. Base seed 0 is the
+  retrain above (`results/eval_bc_gdisc3_r2.json`); everything else is `results/abl2_<arm>_s<seed>.json`. Each
+  cell is 200 episodes (binomial SE about 0.03); the seed-to-seed spread is larger, up to 0.3 on one cell.
+
+  Lift / push success, mean of 2 seeds (the two seeds in brackets):
+
+  | Arm | train lift | train push | held-out lift | held-out push | held-out photo lift | held-out photo push |
+  |---|---|---|---|---|---|---|
+  | Baseline (all randomization) | 0.45 (.34/.55) | 0.38 (.40/.37) | 0.23 (.21/.26) | 0.18 (.19/.18) | 0.22 (.23/.21) | 0.20 (.24/.17) |
+  | No camera randomization | 0.60 (.67/.53) | 0.34 (.19/.49) | **0.18** (.17/.20) | 0.15 (.07/.22) | **0.18** (.18/.19) | 0.16 (.10/.21) |
+  | No visual randomization | **0.13** (.10/.16) | **0.23** (.25/.21) | **0.13** (.10/.15) | **0.13** (.17/.10) | **0.10** (.10/.09) | **0.09** (.13/.06) |
+  | No physics randomization | 0.49 (.49/.50) | **0.19** (.24/.14) | 0.22 (.19/.25) | **0.09** (.11/.08) | 0.23 (.21/.25) | **0.10** (.09/.12) |
+  | 30% of the data | 0.35 (.29/.42) | **0.20** (.23/.17) | **0.20** (.20/.19) | 0.15 (.18/.12) | **0.16** (.17/.16) | **0.11** (.10/.12) |
+  | 10% of the data | **0.02** (.02/.01) | **0.04** (.01/.08) | **0.01** | **0.01** | **0.01** | **0.01** |
+
+  Bold marks cells where both seeds fall below both baseline seeds.
+
+  * **Visual randomization matters most.** Without it, every cell drops below both baseline seeds: lift falls from
+    0.45 to 0.13 on train and roughly halves on both held-out splits. The train split is itself visually randomized,
+    so for this model it is out of distribution too.
+  * **Physics randomization matters for push, not lift.** Without it, push success halves on every split (train 0.38
+    to 0.19, held-out 0.18 to 0.09), while lift is unchanged. Push depends on friction and mass, lift is a grasp.
+  * **Camera randomization: small effect at most.** Held-out lift is lower on both seeds (0.18 against 0.23 and 0.22),
+    but push overlaps the baseline and train lift is higher. 2 seeds do not settle it.
+  * **Data scale is steep.** 30% of the demonstrations (about 2,700 episodes) is below the baseline on most cells but
+    keeps 70-90% of its held-out lift. 10% (about 900) does not learn the tasks at all in this schedule.
 
 ### RL post-training
 
@@ -624,6 +649,7 @@ Done:
     reach 3/3 (train) and 2/3 (held-out), lift 2/3 and 1/3, and push 1/3 and 0/3.
   * The expert succeeds on every cell except held-out push, where it gets 1/3.
 * A reproducibility check of both grounded models after a full retrain (see "Policy results").
+* Randomization and data-scaling ablations: full schedule, 2 seeds per arm (see "Policy results").
 * The inference and benchmark code paths exist and are covered by CPU tests (374 passing, 5 skipped: 4 GPU-only, 1 macOS-only). The latency results on GPU
   are not measured yet.
 
@@ -642,7 +668,6 @@ Fixed along the way (continued):
   * The best checkpoints are now also copied to NFS and checked by md5.
 
 Next:
-* Full-schedule randomization and data-scaling ablations, 2 seeds each (running).
 * Latency benchmark.
 * NFS checkpoint stall, once there is quota for a 7 GB checkpoint.
 
