@@ -29,6 +29,8 @@ success rates are below.</sub></p>
   * A CUDA-graph decode engine produced the wrong tokens, because the KV cache keeps its own write counter. After the
     fix it is token-exact, and RL rollouts run at 610 env-steps/s against 318.
   * Overlapping rollout generation with learning gives 1.46x episodes/s on 1+1 GPUs.
+  * Inference: CUDA graphs cut batch-1 decode from 357 ms to 87 ms (the eager path is launch-bound), and the flow
+    head answers in 35.5 ms; at batch 64 a query costs 3.9 ms (discrete) or 2.3 ms (flow).
 * **Randomization ablations (2 seeds each).** Removing visual randomization cuts lift from 0.45 to 0.13. Removing
   physics randomization halves push on every split but leaves lift unchanged. 10% of the data learns nothing.
 * **Honest negatives kept.** RL round 1 drifted, the first ablation schedule was too short to measure anything, and a
@@ -602,18 +604,37 @@ capture; after it, token agreement is 1.0. The RL runs above use the static-cach
 
 ### Inference latency (p50 ms per query of one 4-step chunk)
 
-| Row | Batch 1 | Batch 64 | Token agreement vs row 2 | Measured / HBM floor |
-|---|---|---|---|---|
-| 1 fp32 eager, no cache | TBD | TBD | TBD | TBD |
-| 2 bf16 eager, no cache | TBD | TBD | TBD | TBD |
-| 3 bf16 + KV cache | TBD | TBD | TBD | TBD |
-| 4 row 3 + sliced action head | TBD | TBD | TBD | TBD |
-| 5 row 4 + static cache + CUDA graph | TBD | TBD | TBD | TBD |
-| 6 flow head, 10 steps, CUDA graph | TBD | TBD | not applicable | TBD |
+One A100 80 GB, grounded discrete model (`bc_gdisc3`) for rows 1-5 and grounded flow model (`bc_gflow6`) for row 6,
+200 real validation frames, 5 interleaved passes over all rows (`results/latency.json`). Batch 64 shows the time for
+the whole batch, with the amortised time per query in brackets.
 
-At batch 1 the decode step is memory-bound (about 1 FLOP per byte against an A100 ridge near 150 FLOP per byte).
-The benchmark reports the bytes read per token, the HBM floor at 2.0 TB/s and the measured-to-floor ratio, so the
-remaining gap can be attributed to launch overhead rather than guessed at.
+| Row | Batch 1 | Batch 64 | Token agreement vs row 2 (B1 / B64) | Measured / HBM floor (B1 / B64) |
+|---|---|---|---|---|
+| 1 fp32 eager, no cache | 335.5 | 10,608 (165.8) | 0.960 / 0.961 | 19.7x / 538x |
+| 2 bf16 eager, no cache | 357.6 | 1,650 (25.8) | 0.978 / 0.994 | 42.0x / 167x |
+| 3 bf16 + KV cache | 357.2 | 453.6 (7.09) | 0.974 / 0.982 | 42.0x / 46.0x |
+| 4 row 3 + sliced action head | 357.4 | 453.0 (7.08) | 0.974 / 0.982 | 56.5x / 59.0x |
+| 5 row 4 + static cache + CUDA graph | **86.9** | **248.9 (3.89)** | 0.974 / 0.982 | 13.7x / 32.4x |
+| 6 flow head, 10 steps, CUDA graph | **35.5** | **146.5 (2.29)** | not applicable | not computed |
+
+* **Batch 1 is launch-bound, not memory-bound.** Rows 1-4 all take 335-358 ms: halving the bytes (fp32 to bf16),
+  caching the prefix and slicing the head change nothing, and fp32 is even slightly faster. Only removing the
+  per-kernel launch cost helps: CUDA graphs bring the same decode to 86.9 ms (4.1x).
+* **Batch 64 is compute- and bytes-bound.** Here each step pays off as expected: bf16 is 6.4x faster than fp32, the
+  KV cache another 3.6x, and CUDA graphs another 1.8x. Per query that is 165.8 ms down to 3.89 ms (43x).
+* **The flow head is the fastest path:** one prefill plus 10 DiT steps in 35.5 ms at batch 1 (2.4x faster than the
+  best discrete decode) and 2.29 ms per query at batch 64.
+* **Token agreement.** Row 2 against its own reference agrees only 0.978 at batch 1. The reference was computed in
+  batches of 50, so about 2% of greedy tokens flip with the batch shape in bf16 alone. Rows 3-5 sit within that
+  (0.974-0.982), so the cache, the sliced head and the graph do not change the decode beyond bf16 noise. fp32 agrees
+  0.96.
+* **Distance to the floor.** Even with graphs, batch 1 is 13.7x above the HBM floor (6.3 ms per query at 2.0 TB/s).
+  The remaining gap is the sequential per-token loop of small kernels, not memory bandwidth. Closing it would take
+  fused decode kernels or fewer action tokens per chunk, which is part of why the flow head is faster.
+* **Measurement caveat.** The run waited until the GPU was below 15% utilisation for 120 s, and the benchmark's own
+  wait passed. Another user's process (3.4 GB, idle when the run started) stayed resident on the same GPU, so the
+  conservative `contended` flag is set on every row. Repeat-to-repeat spread of the p50 is below 1% on every batch-64
+  cell and on rows 5-6, and at most 8% on the batch-1 eager rows.
 
 ## Measurement protocol on shared GPUs
 
@@ -650,8 +671,8 @@ Done:
   * The expert succeeds on every cell except held-out push, where it gets 1/3.
 * A reproducibility check of both grounded models after a full retrain (see "Policy results").
 * Randomization and data-scaling ablations: full schedule, 2 seeds per arm (see "Policy results").
-* The inference and benchmark code paths exist and are covered by CPU tests (374 passing, 5 skipped: 4 GPU-only, 1 macOS-only). The latency results on GPU
-  are not measured yet.
+* Inference latency benchmark on GPU, all 6 rows at batch 1 and 64 (see "Inference latency"). The inference and
+  benchmark code paths are also covered by CPU tests (374 passing, 5 skipped: 4 GPU-only, 1 macOS-only).
 
 Fixed along the way:
 * An rsync `--delete` removed the first set of result JSONs on the server. They were regenerated from the same
@@ -668,7 +689,6 @@ Fixed along the way (continued):
   * The best checkpoints are now also copied to NFS and checked by md5.
 
 Next:
-* Latency benchmark.
 * NFS checkpoint stall, once there is quota for a 7 GB checkpoint.
 
 ## Limitations
